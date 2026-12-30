@@ -303,6 +303,10 @@ pub enum EngineType {
     /// transcribe-rs for the new single-file GGUF models (batch in Session 2,
     /// real streaming in Session 4). This IS a transcription engine.
     TranscribeCpp,
+    /// Native pure-Rust Telegram TinyASR engine (quantized INT4 Zipformer2 /
+    /// Zapformer packs with Silero VAD, TinyLID, and optional TinyPar).
+    /// This IS a transcription engine.
+    TinyAsr,
     /// Local large-language-model engine (GGUF served via the bundled
     /// llama.cpp sidecar). Not a transcription engine.
     LlamaCpp,
@@ -1902,6 +1906,10 @@ id: "gemma-3-4b".to_string(),
             );
         }
 
+        // Native Telegram TinyASR catalog (1 flagship ZH+EN auto-detect bundle
+        // + all 38 official language packs).
+        Self::insert_tinyasr_models(&mut available_models);
+
         // Auto-discover custom Whisper models (.bin files) in the models directory
         if let Err(e) = Self::discover_custom_whisper_models(&models_dir, &mut available_models) {
             warn!("Failed to discover custom models: {}", e);
@@ -1951,6 +1959,10 @@ id: "gemma-3-4b".to_string(),
         manager.auto_select_model_if_needed()?;
 
         Ok(manager)
+    }
+
+    pub fn models_dir(&self) -> &Path {
+        &self.models_dir
     }
 
     pub fn get_available_models(&self) -> Vec<ModelInfo> {
@@ -2050,6 +2062,18 @@ id: "gemma-3-4b".to_string(),
                     supports_language_detection: model.capabilities.lang_detect,
                 },
             );
+        }
+    }
+
+    /// Insert all native Telegram TinyASR models (the recommended ZH+EN
+    /// bilingual auto-detect bundle plus all 38 official language packs).
+    fn insert_tinyasr_models(available_models: &mut HashMap<String, ModelInfo>) {
+        for model in crate::tinyasr_engine::catalog_models() {
+            if available_models.contains_key(&model.id) {
+                warn!("TinyASR model id '{}' already present; skipping", model.id);
+                continue;
+            }
+            available_models.insert(model.id.clone(), model);
         }
     }
 
@@ -2289,6 +2313,14 @@ id: "gemma-3-4b".to_string(),
                 .unwrap_or(true)
         };
 
+        let active_downloads: HashSet<String> = self
+            .cancel_flags
+            .lock()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+
         let mut models = self.available_models.lock().unwrap();
 
         for model in models.values_mut() {
@@ -2297,6 +2329,13 @@ id: "gemma-3-4b".to_string(),
             if model.engine_type == EngineType::Kokoro {
                 model.is_downloaded = true;
                 model.is_downloading = false;
+                model.partial_size = 0;
+                continue;
+            }
+            if model.engine_type == EngineType::TinyAsr {
+                model.is_downloaded =
+                    crate::tinyasr_engine::is_model_installed(&self.models_dir, &model.id);
+                model.is_downloading = active_downloads.contains(&model.id);
                 model.partial_size = 0;
                 continue;
             }
@@ -4074,6 +4113,10 @@ id: "gemma-3-4b".to_string(),
             ));
         }
 
+        if model_info.engine_type == EngineType::TinyAsr {
+            return self.download_tinyasr_model(model_id, &model_info).await;
+        }
+
         // Build the ordered list of sources to try (reliable mirror first, then
         // the canonical URL). Empty only if the model has no URL at all.
         let candidates = Self::download_candidates(&model_info);
@@ -4504,6 +4547,358 @@ id: "gemma-3-4b".to_string(),
         Ok(())
     }
 
+    /// Download, SHA-256 verify, and gunzip a native TinyASR model (single
+    /// pack or ZH+EN auto bundle) plus its shared VAD / TinyLID / TinyPar
+    /// helpers into `<models_dir>/tinyasr/`.
+    async fn download_tinyasr_model(&self, model_id: &str, _model_info: &ModelInfo) -> Result<()> {
+        let required = crate::tinyasr_engine::required_packs(model_id)
+            .ok_or_else(|| anyhow::anyhow!("Unknown TinyASR model id: {}", model_id))?;
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        {
+            let mut flags = self.cancel_flags.lock().unwrap();
+            match flags.entry(model_id.to_string()) {
+                std::collections::hash_map::Entry::Occupied(_) => {
+                    debug!(
+                        "Ignoring duplicate TinyASR download request for {}: already in flight",
+                        model_id
+                    );
+                    return Ok(());
+                }
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(cancel_flag.clone());
+                }
+            }
+        }
+
+        {
+            let mut models = self.available_models.lock().unwrap();
+            if let Some(model) = models.get_mut(model_id) {
+                model.is_downloading = true;
+            }
+        }
+
+        let mut cleanup = DownloadCleanup {
+            available_models: &self.available_models,
+            cancel_flags: &self.cancel_flags,
+            model_id: model_id.to_string(),
+            cancel_flag: cancel_flag.clone(),
+            disarmed: false,
+        };
+
+        let tinyasr_dir = crate::tinyasr_engine::tinyasr_dir(&self.models_dir);
+        fs::create_dir_all(&tinyasr_dir)?;
+
+        struct FetchJob {
+            label: &'static str,
+            url: &'static str,
+            sha256: &'static str,
+            dest: PathBuf,
+            gz_bytes: u64,
+            is_shared_helper: bool,
+        }
+
+        let mut jobs: Vec<FetchJob> = Vec::new();
+        for pack in &required {
+            let dest = tinyasr_dir.join(pack.tzf_filename);
+            if !dest.is_file() {
+                jobs.push(FetchJob {
+                    label: pack.tzf_filename,
+                    url: pack.gz_url,
+                    sha256: pack.sha256,
+                    dest,
+                    gz_bytes: pack.gz_size_bytes,
+                    is_shared_helper: false,
+                });
+            }
+        }
+        for asset in crate::tinyasr_engine::SHARED_ASSETS {
+            let dest = tinyasr_dir.join(asset.filename);
+            if !dest.is_file() {
+                jobs.push(FetchJob {
+                    label: asset.filename,
+                    url: asset.gz_url,
+                    sha256: asset.sha256,
+                    dest,
+                    gz_bytes: asset.gz_size_bytes,
+                    is_shared_helper: true,
+                });
+            }
+        }
+
+        let grand_total: u64 = jobs.iter().map(|j| j.gz_bytes).sum();
+        let mut completed_bytes: u64 = 0;
+
+        static TINYASR_HELPER_LOCK: once_cell::sync::Lazy<tokio::sync::Mutex<()>> =
+            once_cell::sync::Lazy::new(|| tokio::sync::Mutex::new(()));
+
+        for job in jobs {
+            if cancel_flag.load(Ordering::Relaxed) {
+                return Err(anyhow::anyhow!(DOWNLOAD_CANCELLED_ERROR));
+            }
+            let _helper_guard = if job.is_shared_helper {
+                Some(TINYASR_HELPER_LOCK.lock().await)
+            } else {
+                None
+            };
+            if job.dest.is_file() {
+                completed_bytes += job.gz_bytes;
+                continue;
+            }
+
+            let partial = tinyasr_dir.join(format!("{}.gz.partial", job.label));
+            info!(
+                "Downloading TinyASR asset {} for {} from {}",
+                job.label, model_id, job.url
+            );
+            self.download_tinyasr_gz_with_progress(
+                model_id,
+                job.url,
+                &partial,
+                &cancel_flag,
+                completed_bytes,
+                grand_total,
+            )
+            .await?;
+
+            if cancel_flag.load(Ordering::Relaxed) {
+                return Err(anyhow::anyhow!(DOWNLOAD_CANCELLED_ERROR));
+            }
+
+            let _ = self.app_handle.emit("model-verification-started", model_id);
+            let verify_path = partial.clone();
+            let expected_sha = job.sha256;
+            let verify_label = format!("{}:{}", model_id, job.label);
+            tokio::task::spawn_blocking(move || {
+                Self::verify_sha256(&verify_path, Some(expected_sha), &verify_label)
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("SHA256 task panicked: {}", e))??;
+            let _ = self
+                .app_handle
+                .emit("model-verification-completed", model_id);
+
+            let _ = self.app_handle.emit("model-extraction-started", model_id);
+            let gz_src = partial.clone();
+            let dest_path = job.dest.clone();
+            let unpacked = tokio::task::spawn_blocking(move || {
+                crate::tinyasr_engine::gunzip_to_file(&gz_src, &dest_path)
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("TinyASR gunzip task panicked: {}", e))
+            .and_then(|res| res);
+            if let Err(err) = unpacked {
+                remove_partial(&partial);
+                let _ = self.app_handle.emit(
+                    "model-extraction-failed",
+                    &serde_json::json!({
+                        "model_id": model_id,
+                        "error": err.to_string(),
+                    }),
+                );
+                return Err(err);
+            }
+            let _ = self
+                .app_handle
+                .emit("model-extraction-completed", model_id);
+
+            completed_bytes += job.gz_bytes;
+        }
+
+        if crate::tinyasr_engine::is_auto_zh_en(model_id) {
+            crate::tinyasr_engine::write_auto_zh_en_marker(&self.models_dir)?;
+        }
+
+        {
+            let mut flags = self.cancel_flags.lock().unwrap();
+            if cancel_flag.load(Ordering::Relaxed) {
+                return Err(anyhow::anyhow!(DOWNLOAD_CANCELLED_ERROR));
+            }
+            if flags
+                .get(model_id)
+                .is_some_and(|registered| Arc::ptr_eq(registered, &cancel_flag))
+            {
+                flags.remove(model_id);
+            }
+        }
+
+        cleanup.disarmed = true;
+        self.update_download_status()?;
+        let _ = self.app_handle.emit("model-download-complete", model_id);
+        info!("Successfully installed TinyASR model {}", model_id);
+        Ok(())
+    }
+
+    /// Stream one `.gz` TinyASR asset with retries, stall timeout, resume, and
+    /// cumulative progress reporting under `model_id`.
+    async fn download_tinyasr_gz_with_progress(
+        &self,
+        model_id: &str,
+        url: &str,
+        partial_path: &Path,
+        cancel_flag: &Arc<AtomicBool>,
+        base_downloaded: u64,
+        grand_total: u64,
+    ) -> Result<()> {
+        const ATTEMPTS: u32 = 4;
+        let mut last_error: Option<anyhow::Error> = None;
+
+        for attempt in 1..=ATTEMPTS {
+            if cancel_flag.load(Ordering::Relaxed) {
+                return Err(anyhow::anyhow!(DOWNLOAD_CANCELLED_ERROR));
+            }
+
+            let attempt_result: Result<AttemptOutcome> = async {
+                let client = download_client()?;
+                let mut resume_from = if partial_path.exists() {
+                    partial_path.metadata()?.len()
+                } else {
+                    0
+                };
+
+                let mut request = client.get(url);
+                if resume_from > 0 {
+                    request = request.header("Range", format!("bytes={}-", resume_from));
+                }
+                let mut response = send_with_stall_timeout(request).await?;
+                if resume_from > 0 {
+                    let status = response.status();
+                    let range_start_ok = status == reqwest::StatusCode::PARTIAL_CONTENT
+                        && response
+                            .headers()
+                            .get(reqwest::header::CONTENT_RANGE)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|v| v.strip_prefix("bytes "))
+                            .and_then(|v| v.split('-').next())
+                            .and_then(|v| v.trim().parse::<u64>().ok())
+                            .is_none_or(|start| start == resume_from);
+                    if !range_start_ok {
+                        drop(response);
+                        let _ = fs::remove_file(partial_path);
+                        resume_from = 0;
+                        response = send_with_stall_timeout(client.get(url)).await?;
+                    }
+                }
+
+                let status = response.status();
+                if !status.is_success() && status != reqwest::StatusCode::PARTIAL_CONTENT {
+                    return Err(HttpStatusError { status }.into());
+                }
+
+                let file_total = if resume_from > 0 {
+                    resume_from + response.content_length().unwrap_or(0)
+                } else {
+                    response.content_length().unwrap_or(0)
+                };
+                let effective_total = grand_total.max(base_downloaded + file_total);
+
+                let mut file_downloaded = resume_from;
+                let mut stream = response.bytes_stream();
+                let mut file = std::io::BufWriter::with_capacity(
+                    DOWNLOAD_WRITE_BUFFER,
+                    if resume_from > 0 {
+                        std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(partial_path)?
+                    } else {
+                        std::fs::File::create(partial_path)?
+                    },
+                );
+
+                let emit = |cur_file_bytes: u64| {
+                    let overall = (base_downloaded + cur_file_bytes).min(effective_total);
+                    let _ = self.app_handle.emit(
+                        "model-download-progress",
+                        &DownloadProgress {
+                            model_id: model_id.to_string(),
+                            downloaded: overall,
+                            total: effective_total,
+                            percentage: if effective_total > 0 {
+                                (overall as f64 / effective_total as f64) * 100.0
+                            } else {
+                                0.0
+                            },
+                        },
+                    );
+                };
+
+                emit(file_downloaded);
+                let mut last_emit = Instant::now();
+                let throttle = Duration::from_millis(100);
+
+                while let Some(chunk) = next_chunk_or_stall(&mut stream).await.inspect_err(|_| {
+                    let _ = file.flush();
+                })? {
+                    if cancel_flag.load(Ordering::Relaxed) {
+                        let _ = file.flush();
+                        drop(file);
+                        return Ok(AttemptOutcome::Cancelled);
+                    }
+                    file.write_all(&chunk)?;
+                    file_downloaded += chunk.len() as u64;
+                    if last_emit.elapsed() >= throttle {
+                        emit(file_downloaded);
+                        last_emit = Instant::now();
+                    }
+                }
+
+                emit(file_downloaded);
+                file.flush()?;
+                drop(file);
+
+                if file_total > 0 && file_downloaded < file_total {
+                    return Err(anyhow::anyhow!(
+                        "incomplete TinyASR download: got {} of {} bytes",
+                        file_downloaded,
+                        file_total
+                    ));
+                }
+                Ok(AttemptOutcome::Completed)
+            }
+            .await;
+
+            match attempt_result {
+                Ok(AttemptOutcome::Completed) => return Ok(()),
+                Ok(AttemptOutcome::Cancelled) => {
+                    return Err(anyhow::anyhow!(DOWNLOAD_CANCELLED_ERROR));
+                }
+                Err(e) => {
+                    let retryable = match e.downcast_ref::<HttpStatusError>() {
+                        Some(HttpStatusError { status }) => {
+                            status.is_server_error()
+                                || *status == reqwest::StatusCode::REQUEST_TIMEOUT
+                                || *status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                        }
+                        None => true,
+                    };
+                    warn!(
+                        "TinyASR download attempt {}/{} for {} ({}) failed: {}",
+                        attempt, ATTEMPTS, model_id, url, e
+                    );
+                    last_error = Some(e);
+                    if !retryable {
+                        break;
+                    }
+                    if attempt < ATTEMPTS {
+                        let backoff = Duration::from_secs(1u64 << (attempt - 1));
+                        let deadline = Instant::now() + backoff;
+                        while Instant::now() < deadline {
+                            if cancel_flag.load(Ordering::Relaxed) {
+                                return Err(anyhow::anyhow!(DOWNLOAD_CANCELLED_ERROR));
+                            }
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                        }
+                    }
+                }
+            }
+        }
+
+        Err(last_error.unwrap_or_else(|| {
+            anyhow::anyhow!("Failed to download TinyASR asset for {}", model_id)
+        }))
+    }
+
     pub fn delete_model(&self, model_id: &str) -> Result<()> {
         debug!("ModelManager: delete_model called for: {}", model_id);
 
@@ -4553,6 +4948,16 @@ id: "gemma-3-4b".to_string(),
                 "Unregistered local model '{}' (file left in place at {})",
                 model_id, local_path
             );
+            let _ = self.app_handle.emit("model-deleted", model_id);
+            return Ok(());
+        }
+
+        if model_info.engine_type == EngineType::TinyAsr {
+            let deleted = crate::tinyasr_engine::delete_model_files(&self.models_dir, model_id)?;
+            if !deleted {
+                return Err(anyhow::anyhow!("No model files found to delete"));
+            }
+            self.update_download_status()?;
             let _ = self.app_handle.emit("model-deleted", model_id);
             return Ok(());
         }

@@ -5725,6 +5725,12 @@ export type EngineType = "Whisper" | "Parakeet" | "Moonshine" | "MoonshineStream
  */
 "TranscribeCpp" | 
 /**
+ * Native pure-Rust Telegram TinyASR engine (quantized INT4 Zipformer2 /
+ * Zapformer packs with Silero VAD, TinyLID, and optional TinyPar).
+ * This IS a transcription engine.
+ */
+"TinyAsr" | 
+/**
  * Local large-language-model engine (GGUF served via the bundled
  * llama.cpp sidecar). Not a transcription engine.
  */

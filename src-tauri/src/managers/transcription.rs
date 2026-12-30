@@ -539,6 +539,9 @@ pub struct TranscriptionManager {
     /// because it works through one queue; a batch run that arrives during a
     /// live stream waits for the stream to end.
     engine: EngineSupervisor,
+    /// Native pure-Rust Telegram TinyASR runtime (loaded on demand when an
+    /// `EngineType::TinyAsr` model is selected).
+    tinyasr: crate::tinyasr_engine::TinyAsrRuntime,
     model_manager: Arc<ModelManager>,
     app_handle: AppHandle,
     current_model_id: Arc<Mutex<Option<String>>>,
@@ -593,6 +596,7 @@ impl TranscriptionManager {
             .clone();
         let manager = Self {
             engine,
+            tinyasr: crate::tinyasr_engine::TinyAsrRuntime::new(),
             model_manager,
             app_handle: app_handle.clone(),
             current_model_id: Arc::new(Mutex::new(None)),
@@ -698,7 +702,7 @@ impl TranscriptionManager {
     /// while its worker is replaced after a crash, so a run or stream in
     /// progress never reads as "unloaded".
     pub fn is_model_loaded(&self) -> bool {
-        self.engine.loaded().is_some()
+        self.engine.loaded().is_some() || self.tinyasr.is_loaded()
     }
 
     /// Whether a speech model load is in progress right now. The recording
@@ -723,7 +727,7 @@ impl TranscriptionManager {
     /// model id and the UI in step, so the next use loads the model again and
     /// reports why it can't.
     fn forget_model_if_engine_dropped(&self, error: &str) {
-        if self.engine.loaded().is_some() {
+        if self.engine.loaded().is_some() || self.tinyasr.is_loaded() {
             return;
         }
         let forgotten = self
@@ -797,6 +801,7 @@ impl TranscriptionManager {
     pub fn stop_engine_before_exit(&self, timeout: Duration) -> bool {
         // Unconditionally: a load in progress has a worker but no model yet.
         // And without waiting for a live stream, which ends with the app.
+        self.tinyasr.unload();
         self.engine.unload_now().wait_timeout(timeout)
     }
 
@@ -805,6 +810,7 @@ impl TranscriptionManager {
     /// load is queued behind this unload, so the unload can never affect it.
     /// Only the worker's exit is left to wait for.
     fn begin_unload(&self) -> crate::engine_supervisor::Unloading {
+        self.tinyasr.unload();
         let unloading = self.engine.unload();
         {
             let mut current_model = self
@@ -947,6 +953,46 @@ impl TranscriptionManager {
         };
 
         let loaded = match model_info.engine_type {
+            EngineType::TinyAsr => {
+                *self
+                    .current_model_id
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+                // Release any resident transcribe.cpp worker so GPU VRAM is freed
+                // immediately when switching to CPU-native TinyASR.
+                drop(self.engine.unload());
+                self.tinyasr
+                    .load(model_id, self.model_manager.models_dir())
+                    .map_err(|e| {
+                        let error_msg = format!("Failed to load TinyASR model {}: {}", model_id, e);
+                        emit_loading_failed(&error_msg);
+                        anyhow::anyhow!(error_msg)
+                    })?;
+
+                {
+                    let mut current_model = self
+                        .current_model_id
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    *current_model = Some(model_id.to_string());
+                }
+                self.touch_activity();
+                let _ = self.app_handle.emit(
+                    "model-state-changed",
+                    ModelStateEvent {
+                        event_type: "loading_completed".to_string(),
+                        model_id: Some(model_id.to_string()),
+                        model_name: Some(model_info.name.clone()),
+                        error: None,
+                    },
+                );
+                debug!(
+                    "Successfully loaded TinyASR transcription model: {} (took {}ms)",
+                    model_id,
+                    load_start.elapsed().as_millis()
+                );
+                return Ok(());
+            }
             // Every speech model loads through transcribe.cpp, which reads the
             // format from the file header: a GGUF, or a whisper.cpp `.bin` (the
             // legacy Whisper catalog entries, custom `.bin` files dropped into
@@ -956,6 +1002,7 @@ impl TranscriptionManager {
             // transcription worker (`engine_supervisor`), which picks the
             // device, opens the session and reports what it bound to.
             EngineType::Whisper | EngineType::TranscribeCpp => {
+                self.tinyasr.unload();
                 // Clear the id first: if this load fails, the status must read
                 // "no model loaded", not the model the worker is replacing.
                 *self
@@ -1382,6 +1429,34 @@ impl TranscriptionManager {
         // it, and the VAD runs here in the app, never in the worker.
         let vad_path = crate::managers::audio::silero_vad_path(&self.app_handle).ok();
 
+        // Wait for any in-progress load before checking which engine is active.
+        {
+            let mut is_loading = self.is_loading.lock().unwrap_or_else(|e| e.into_inner());
+            while *is_loading {
+                is_loading = self
+                    .loading_condvar
+                    .wait(is_loading)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+        }
+
+        if let Some(active) = self.tinyasr.active() {
+            let hints = recognition_prompt_words(&settings);
+            let decoded = catch_unwind(AssertUnwindSafe(|| {
+                active.transcribe_batch(&audio, &settings, &hints, cancel.as_ref())
+            }));
+            let (text, tiny_facts) = match decoded {
+                Ok(res) => res?,
+                Err(payload) => {
+                    let message = panic_payload_message(payload.as_ref());
+                    error!("TinyASR transcription panicked: {}", message);
+                    return Err(anyhow::anyhow!("TinyASR transcription panicked: {}", message));
+                }
+            };
+            let facts = RunFacts::tinyasr(&tiny_facts);
+            return Ok(self.finish_transcription(&settings, text, st, &facts));
+        }
+
         let info = self.wait_for_loaded_model()?;
         let plan = transcribe_cpp_run_plan(
             &settings,
@@ -1706,6 +1781,11 @@ impl TranscriptionManager {
             }
         }
 
+        if let Some(active) = self.tinyasr.active() {
+            self.run_tinyasr_stream_worker(rx, generation, cancel, active);
+            return;
+        }
+
         // The loaded model's own capabilities decide, not the model list.
         let Some(info) = self
             .engine
@@ -1921,6 +2001,320 @@ impl TranscriptionManager {
                     facts: final_facts,
                 });
             let _ = reply.send(result);
+        }
+    }
+
+    /// Worker body for a native TinyASR live stream.
+    ///
+    /// - When the language is fixed (explicit selection or single-language pack),
+    ///   opens `tinyasr::Session` immediately and emits committed + tentative
+    ///   text to the overlay as speech arrives.
+    /// - When auto-detecting across multiple languages (e.g. `tinyasr-auto-zh-en`
+    ///   with `selected_language = "auto"`), buffers up to ~1.2 s of speech, runs
+    ///   `tinylid` once to pick the pack/language, replays the buffer into a live
+    ///   `Session`, and streams from there. Recordings shorter than ~1.2 s decode
+    ///   via full-context `Transcription` on finalize so short utterances remain
+    ///   instant and accurate.
+    fn run_tinyasr_stream_worker(
+        &self,
+        rx: mpsc::Receiver<StreamCmd>,
+        generation: u64,
+        cancel: CancelToken,
+        active: Arc<crate::tinyasr_engine::ActiveTinyAsr>,
+    ) {
+        struct TinyLiveState {
+            committed_words: Vec<tinyasr::Word>,
+            open_words: Vec<tinyasr::Word>,
+            tail_words: Vec<tinyasr::Word>,
+            live_script: LiveScript,
+            display_hints: Vec<String>,
+            display_threshold: f64,
+            flow_phrase: Option<String>,
+        }
+
+        impl TinyLiveState {
+            fn emit_snapshot(
+                &mut self,
+                app: &AppHandle,
+                raw_committed: &str,
+                raw_tentative: &str,
+                notify_flow: bool,
+            ) {
+                let (committed, tentative) = self.live_script.apply(raw_committed, raw_tentative);
+                let committed = correct_live_display(
+                    &committed,
+                    &self.display_hints,
+                    self.display_threshold,
+                    self.flow_phrase.as_deref(),
+                );
+                if notify_flow {
+                    crate::flow::note_live_transcript(app, &committed);
+                }
+                let _ = app.emit(
+                    "stream-text",
+                    StreamTextPayload {
+                        committed,
+                        tentative,
+                    },
+                );
+            }
+
+            fn apply_events(
+                &mut self,
+                app: &AppHandle,
+                router: &StreamRouter,
+                generation: u64,
+                events: Vec<tinyasr::Event>,
+                emit_live: bool,
+            ) {
+                let mut changed = false;
+                for ev in events {
+                    match ev {
+                        tinyasr::Event::Commit(ws) => {
+                            if !ws.is_empty() {
+                                self.committed_words.extend(ws);
+                                changed = true;
+                            }
+                        }
+                        tinyasr::Event::Replace(ws) => {
+                            self.committed_words = ws;
+                            self.open_words.clear();
+                            self.tail_words.clear();
+                            changed = true;
+                        }
+                        tinyasr::Event::Partial { open, tail } => {
+                            self.open_words = open;
+                            self.tail_words = tail;
+                            changed = true;
+                        }
+                        tinyasr::Event::Eou { .. } => {}
+                    }
+                }
+                if changed && emit_live && router.is_generation_current(generation) {
+                    let raw_committed = crate::tinyasr_engine::join_words(&self.committed_words);
+                    let raw_tentative = crate::tinyasr_engine::format_live_tentative(
+                        &raw_committed,
+                        &self.open_words,
+                        &self.tail_words,
+                    );
+                    self.emit_snapshot(app, &raw_committed, &raw_tentative, true);
+                }
+            }
+        }
+
+        let _infer_guard = active.lock_inference();
+        let settings = get_settings(&self.app_handle);
+        let prompt_hints = recognition_prompt_words(&settings);
+        let phrase_refs: Vec<&str> = prompt_hints
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let words_biased = !phrase_refs.is_empty();
+
+        let effective_initial = language::effective_language(
+            &settings.selected_language,
+            &active.ui_languages,
+            active.supports_language_detection,
+        );
+        let mut live = TinyLiveState {
+            committed_words: Vec::new(),
+            open_words: Vec::new(),
+            tail_words: Vec::new(),
+            live_script: LiveScript::new(chinese_script::script_rule(
+                &settings.selected_language,
+                &effective_initial,
+                settings.chinese_script,
+                &active.ui_languages,
+            )),
+            display_hints: if words_biased {
+                Vec::new()
+            } else {
+                recognition_words(&settings)
+            },
+            display_threshold: settings.word_correction_threshold,
+            flow_phrase: settings
+                .flow_enabled
+                .then(|| settings.flow_phrase.trim().to_string())
+                .filter(|p| !p.is_empty()),
+        };
+
+        let mut session: Option<tinyasr::Session<'_>> = None;
+        let mut resolved_lang = effective_initial;
+
+        if let Some((pack_idx, tiny_lang, app_lang)) = active.fixed_pack_and_lang(&settings) {
+            if let Some(pack) = active.packs.get(pack_idx) {
+                match tinyasr::Session::new(
+                    &pack.models,
+                    &tiny_lang,
+                    tinyasr::Options::default(),
+                ) {
+                    Ok(mut s) => {
+                        if words_biased {
+                            s.set_context_phrases(&phrase_refs, tinyasr::DEFAULT_CONTEXT_SCORE);
+                        }
+                        resolved_lang = app_lang;
+                        session = Some(s);
+                    }
+                    Err(e) => {
+                        warn!(
+                            "TinyASR live session init failed ({}); falling back to batch",
+                            e
+                        );
+                        self.drain_stream_no_model(rx);
+                        self.stream_router.clear(generation);
+                        return;
+                    }
+                }
+            }
+        }
+
+        // Wait ~1.2 s of VAD-kept speech before running TinyLID on auto-detect
+        // models so the language classifier hears real syllables.
+        const AUTO_LID_SAMPLES: usize = 16_000 * 12 / 10;
+        let mut prebuf: Vec<f32> = Vec::new();
+        let mut finalize_reply: Option<mpsc::Sender<Option<LiveResult>>> = None;
+        let mut cancelled = false;
+
+        self.touch_activity();
+
+        while let Ok(cmd) = rx.recv() {
+            match cmd {
+                StreamCmd::Feed(mut pcm) => {
+                    self.stream_router.note_feed_consumed();
+                    if cancel.is_cancelled() {
+                        cancelled = true;
+                        break;
+                    }
+                    sanitize_pcm(&mut pcm);
+                    if let Some(s) = session.as_mut() {
+                        let events = s.push(&pcm);
+                        live.apply_events(
+                            &self.app_handle,
+                            &self.stream_router,
+                            generation,
+                            events,
+                            true,
+                        );
+                    } else {
+                        prebuf.extend_from_slice(&pcm);
+                        if prebuf.len() >= AUTO_LID_SAMPLES {
+                            let (pack_idx, tiny_lang, app_lang) =
+                                active.choose_pack_and_lang(&prebuf, &settings);
+                            if let Some(pack) = active.packs.get(pack_idx) {
+                                match tinyasr::Session::new(
+                                    &pack.models,
+                                    &tiny_lang,
+                                    tinyasr::Options::default(),
+                                ) {
+                                    Ok(mut s) => {
+                                        if words_biased {
+                                            s.set_context_phrases(
+                                                &phrase_refs,
+                                                tinyasr::DEFAULT_CONTEXT_SCORE,
+                                            );
+                                        }
+                                        resolved_lang = app_lang;
+                                        let buffered = std::mem::take(&mut prebuf);
+                                        let events = s.push(&buffered);
+                                        live.apply_events(
+                                            &self.app_handle,
+                                            &self.stream_router,
+                                            generation,
+                                            events,
+                                            true,
+                                        );
+                                        session = Some(s);
+                                    }
+                                    Err(e) => {
+                                        warn!(
+                                            "TinyASR auto-LID live session init failed ({}); falling back to batch",
+                                            e
+                                        );
+                                        self.drain_stream_no_model(rx);
+                                        self.stream_router.clear(generation);
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    self.touch_activity();
+                }
+                StreamCmd::Finalize { reply, .. } => {
+                    finalize_reply = Some(reply);
+                    break;
+                }
+                StreamCmd::Cancel => {
+                    cancelled = true;
+                    break;
+                }
+            }
+        }
+
+        let mut final_result: Option<LiveResult> = None;
+
+        if !cancelled && !cancel.is_cancelled() {
+            if let Some(mut s) = session.take() {
+                let events = s.finish();
+                live.apply_events(
+                    &self.app_handle,
+                    &self.stream_router,
+                    generation,
+                    events,
+                    false,
+                );
+                let final_text = crate::tinyasr_engine::join_words(&live.committed_words);
+                live.emit_snapshot(&self.app_handle, &final_text, "", false);
+                if !final_text.trim().is_empty() {
+                    let tiny_facts = crate::tinyasr_engine::TinyAsrDecodeFacts {
+                        words_biased,
+                        effective_language: resolved_lang,
+                        languages: active.ui_languages.clone(),
+                    };
+                    final_result = Some(LiveResult {
+                        text: final_text,
+                        facts: RunFacts::tinyasr(&tiny_facts),
+                    });
+                }
+            } else if !prebuf.is_empty() {
+                // Short utterance (<1.2 s) in auto-detect mode: detect language
+                // on the full buffered clip and decode with full context.
+                let (pack_idx, tiny_lang, app_lang) =
+                    active.choose_pack_and_lang(&prebuf, &settings);
+                match active.transcribe_batch_unlocked(
+                    pack_idx,
+                    &tiny_lang,
+                    &app_lang,
+                    &prebuf,
+                    &prompt_hints,
+                    Some(&cancel),
+                ) {
+                    Ok((text, tiny_facts)) if !text.trim().is_empty() => {
+                        live.emit_snapshot(&self.app_handle, &text, "", false);
+                        final_result = Some(LiveResult {
+                            text,
+                            facts: RunFacts::tinyasr(&tiny_facts),
+                        });
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        if !is_cancellation(&e) {
+                            warn!(
+                                "TinyASR short-clip stream decode failed ({}); falling back to batch",
+                                e
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        drop(session);
+        self.stream_router.clear(generation);
+
+        if let Some(reply) = finalize_reply {
+            let _ = reply.send(final_result);
         }
     }
 
@@ -2330,6 +2724,16 @@ impl RunFacts {
             translated: plan.translated,
             effective_language: plan.effective_language.clone(),
             languages: plan.languages.clone(),
+        }
+    }
+
+    fn tinyasr(facts: &crate::tinyasr_engine::TinyAsrDecodeFacts) -> Self {
+        Self {
+            words_biased: facts.words_biased,
+            remove_fillers: true,
+            translated: false,
+            effective_language: facts.effective_language.clone(),
+            languages: facts.languages.clone(),
         }
     }
 

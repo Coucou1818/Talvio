@@ -438,10 +438,20 @@ export const ModelsSettings: React.FC<ModelsSettingsProps> = ({
       }
       if (query) {
         const displayName = getTranslatedModelName(model, t).toLowerCase();
-        if (
-          !displayName.includes(query) &&
-          !model.name.toLowerCase().includes(query)
-        ) {
+        const matchesSearch =
+          displayName.includes(query) ||
+          model.name.toLowerCase().includes(query) ||
+          model.id.toLowerCase().includes(query) ||
+          model.description.toLowerCase().includes(query) ||
+          model.supported_languages.some((code) => {
+            const lowerCode = code.toLowerCase();
+            return (
+              lowerCode.includes(query) ||
+              languageLabel(code, i18n.language).toLowerCase().includes(query) ||
+              languageLabel(code, "en").toLowerCase().includes(query)
+            );
+          });
+        if (!matchesSearch) {
           return false;
         }
       }
@@ -455,6 +465,7 @@ export const ModelsSettings: React.FC<ModelsSettingsProps> = ({
     nameSearch,
     shortList,
     t,
+    i18n.language,
   ]);
 
   // Downloaded (custom and on-the-way included) above available, each in

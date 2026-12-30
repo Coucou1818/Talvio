@@ -1,6 +1,6 @@
 [package]
 name = "talvio"
-version = "2.2.1"
+version = "2.2.2"
 description = "Talvio"
 authors = ["Ishan Gautam"]
 edition = "2021"
@@ -223,6 +223,7 @@ transcribe-cpp = { version = "=0.4.0", default-features = false, features = [
 # pinned (webrtc's tokio needs a newer patch release).
 libc = "0.2.182"
 handy-keys = "0.2.4"
+tinyasr = { path = "vendor/tinyasr" }
 ferrous-opencc = "0.2.3"
 clap = { version = "4", features = ["derive"] }
 specta = "=2.0.0-rc.22"

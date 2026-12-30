@@ -45,6 +45,7 @@ const getLanguageDisplayText = (
  */
 export const isLegacyModel = (model: ModelInfo): boolean =>
   model.engine_type !== "TranscribeCpp" &&
+  model.engine_type !== "TinyAsr" &&
   model.engine_type !== "LlamaCpp" &&
   model.engine_type !== "Kokoro" &&
   model.engine_type !== "NativeTts";

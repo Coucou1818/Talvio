@@ -52,6 +52,8 @@ mod stt_cloud_bench;
 #[cfg(test)]
 mod stt_cloud_live_tests;
 mod stt_cloud_stream;
+mod tinyasr_catalog;
+pub mod tinyasr_engine;
 mod transcription_coordinator;
 mod tray;
 mod tray_i18n;
