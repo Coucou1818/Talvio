@@ -1,0 +1,134 @@
+name: "Build TinyASR Windows"
+
+on:
+  workflow_dispatch:
+    inputs:
+      no_cache:
+        description: "Build from scratch without Cargo cache"
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  prepare:
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    outputs:
+      commit-sha: ${{ steps.commit-info.outputs.sha }}
+      version: ${{ steps.commit-info.outputs.version }}
+      release-id: ${{ steps.resolve-release.outputs.id }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Apply TinyASR integration if pending
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -f tinyasr-patch/01-backend-model.patch ]; then
+            echo "TinyASR integration is already applied on main."
+            exit 0
+          fi
+
+          echo "Vendoring dkaraush/tinyasr (pinned source-only sparse checkout)..."
+          rm -rf /tmp/tinyasr-src src-tauri/vendor/tinyasr
+          git clone --filter=blob:none --no-checkout https://github.com/dkaraush/tinyasr.git /tmp/tinyasr-src
+          git -C /tmp/tinyasr-src sparse-checkout set --no-cone /Cargo.toml /LICENSE /src/
+          git -C /tmp/tinyasr-src checkout c2e03f26442ab2e4b9e14c3919a85eede2f86d84
+
+          mkdir -p src-tauri/vendor/tinyasr
+          cp /tmp/tinyasr-src/LICENSE src-tauri/vendor/tinyasr/LICENSE
+          cp -r /tmp/tinyasr-src/src src-tauri/vendor/tinyasr/src
+          cat > src-tauri/vendor/tinyasr/Cargo.toml <<'EOF'
+          [package]
+          name = "tinyasr"
+          version = "0.1.0"
+          edition = "2024"
+          license = "Apache-2.0"
+          description = "Vendored Telegram TinyASR pure-Rust speech recognition engine"
+          repository = "https://github.com/dkaraush/tinyasr"
+
+          [lib]
+          crate-type = ["rlib"]
+
+          [features]
+          default = ["std"]
+          std = []
+          c-api = []
+
+          [dependencies]
+          EOF
+
+          echo "Applying TinyASR patches..."
+          git apply --check tinyasr-patch/01-backend-model.patch
+          git apply tinyasr-patch/01-backend-model.patch
+          git apply --check tinyasr-patch/02-backend-transcription-ui.patch
+          git apply tinyasr-patch/02-backend-transcription-ui.patch
+
+          git rm -rf tinyasr-patch
+          git add src-tauri/vendor/tinyasr
+          git add -A
+
+          git config user.name "Coucou1818"
+          git config user.email "Coucou1818@users.noreply.github.com"
+          git commit -m "feat: integrate full native Telegram TinyASR engine and 39-model catalog"
+          git push origin HEAD:main
+
+      - name: Read commit SHA and version
+        id: commit-info
+        shell: bash
+        run: |
+          SHA="$(git rev-parse HEAD)"
+          VERSION="$(grep -o '"version": "[^"]*"' src-tauri/tauri.conf.json | cut -d'"' -f4)"
+          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Building commit ${SHA} (v${VERSION})"
+
+      - name: Create or reuse draft release
+        id: resolve-release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.commit-info.outputs.version }}
+          SHA: ${{ steps.commit-info.outputs.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="v${VERSION}"
+          EXISTING_ID="$(gh api "repos/${GITHUB_REPOSITORY}/releases" --jq ".[] | select(.tag_name == \"${TAG}\" and .draft == true) | .id" | head -n1 || true)"
+          if [ -n "${EXISTING_ID}" ]; then
+            echo "Reusing existing draft release ${EXISTING_ID} for ${TAG}, pinning to ${SHA}"
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/${EXISTING_ID}" \
+              -f target_commitish="${SHA}" > /dev/null
+            echo "id=${EXISTING_ID}" >> "$GITHUB_OUTPUT"
+          else
+            CREATED_ID="$(gh api -X POST "repos/${GITHUB_REPOSITORY}/releases" \
+              -f tag_name="${TAG}" \
+              -f name="Talvio ${TAG} (Native TinyASR)" \
+              -f target_commitish="${SHA}" \
+              -F draft=true \
+              -F prerelease=false \
+              -f body="Unsigned Windows x64 build of Talvio with full native Telegram TinyASR support (TinyASR Auto ZH+EN bilingual bundle + all 38 official TinyASR language packs, pure-Rust CPU engine with zero GPU VRAM usage)." \
+              --jq .id)"
+            echo "Created draft release ${CREATED_ID} for ${TAG}"
+            echo "id=${CREATED_ID}" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-windows:
+    permissions:
+      contents: write
+    needs: prepare
+    uses: ./.github/workflows/build.yml
+    with:
+      platform: windows-latest
+      target: x86_64-pc-windows-msvc
+      build-args: ""
+      sign-binaries: false
+      asset-prefix: "talvio"
+      upload-artifacts: true
+      release-id: ${{ needs.prepare.outputs.release-id }}
+      ref: ${{ needs.prepare.outputs.commit-sha }}
+      no-cache: ${{ inputs.no_cache }}
+    secrets: inherit
