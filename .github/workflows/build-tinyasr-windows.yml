@@ -24,57 +24,28 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Apply TinyASR integration if pending
+      - name: Apply TinyASR patches if pending
         shell: bash
         run: |
           set -euo pipefail
-          if [ ! -f tinyasr-patch/01-backend-model.patch ]; then
-            echo "TinyASR integration is already applied on main."
+          if [ ! -d tinyasr-patch ]; then
+            echo "No pending TinyASR patches on main."
             exit 0
           fi
 
-          echo "Vendoring dkaraush/tinyasr (pinned source-only sparse checkout)..."
-          rm -rf /tmp/tinyasr-src src-tauri/vendor/tinyasr
-          git clone --filter=blob:none --no-checkout https://github.com/dkaraush/tinyasr.git /tmp/tinyasr-src
-          git -C /tmp/tinyasr-src sparse-checkout set --no-cone /Cargo.toml /LICENSE /src/
-          git -C /tmp/tinyasr-src checkout c2e03f26442ab2e4b9e14c3919a85eede2f86d84
-
-          mkdir -p src-tauri/vendor/tinyasr
-          cp /tmp/tinyasr-src/LICENSE src-tauri/vendor/tinyasr/LICENSE
-          cp -r /tmp/tinyasr-src/src src-tauri/vendor/tinyasr/src
-          cat > src-tauri/vendor/tinyasr/Cargo.toml <<'EOF'
-          [package]
-          name = "tinyasr"
-          version = "0.1.0"
-          edition = "2024"
-          license = "Apache-2.0"
-          description = "Vendored Telegram TinyASR pure-Rust speech recognition engine"
-          repository = "https://github.com/dkaraush/tinyasr"
-
-          [lib]
-          crate-type = ["rlib"]
-
-          [features]
-          default = ["std"]
-          std = []
-          c-api = []
-
-          [dependencies]
-          EOF
-
-          echo "Applying TinyASR patches..."
-          git apply --check tinyasr-patch/01-backend-model.patch
-          git apply tinyasr-patch/01-backend-model.patch
-          git apply --check tinyasr-patch/02-backend-transcription-ui.patch
-          git apply tinyasr-patch/02-backend-transcription-ui.patch
+          shopt -s nullglob
+          for p in tinyasr-patch/*.patch; do
+            echo "Applying $p..."
+            git apply --check "$p"
+            git apply "$p"
+          done
 
           git rm -rf tinyasr-patch
-          git add src-tauri/vendor/tinyasr
           git add -A
 
           git config user.name "Coucou1818"
           git config user.email "Coucou1818@users.noreply.github.com"
-          git commit -m "feat: integrate full native Telegram TinyASR engine and 39-model catalog"
+          git commit -m "fix: remove duplicate ModelManager::models_dir definition"
           git push origin HEAD:main
 
       - name: Read commit SHA and version
