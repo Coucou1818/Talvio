@@ -1961,10 +1961,6 @@ id: "gemma-3-4b".to_string(),
         Ok(manager)
     }
 
-    pub fn models_dir(&self) -> &Path {
-        &self.models_dir
-    }
-
     pub fn get_available_models(&self) -> Vec<ModelInfo> {
         let models = self.available_models.lock().unwrap();
         let mut list: Vec<ModelInfo> = models.values().cloned().map(stamped).collect();
